@@ -521,15 +521,18 @@ struct Mutation {
 }
 #[tauri::command]
 fn list_startups() -> StartupList {
-    let script = r#"$x=@();$paths=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run');foreach($p in $paths){if(Test-Path $p){$o=Get-ItemProperty $p;foreach($n in $o.PSObject.Properties.Name|?{$_ -notmatch '^PS'}){$x+=[pscustomobject]@{id=($p+'|'+$n);name=$n;source='registry';location=$p;command=[string]$o.$n;enabled=$true;canEdit=$true;canDelete=$true;needsAdmin=$p.StartsWith('HKLM');protected=$false}}};$x|ConvertTo-Json -Compress"#;
-    let entries = ps(script)
-        .ok()
-        .and_then(|x| serde_json::from_str(&x).ok())
-        .unwrap_or_default();
+    let script = r#"$x=@();$paths=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run');foreach($p in $paths){if(Test-Path $p){$o=Get-ItemProperty $p;foreach($n in $o.PSObject.Properties.Name|?{$_ -notmatch '^PS'}){$x+=[pscustomobject]@{id=($p+'|'+$n);name=$n;source='registry';location=$p;command=[string]$o.$n;enabled=$true;canEdit=$true;canDelete=$true;needsAdmin=$p.StartsWith('HKLM');protected=$false}}}};ConvertTo-Json -InputObject $x -Compress"#;
+    let (entries, warnings) = match ps(script) {
+        Ok(output) => match serde_json::from_str(output.trim()) {
+            Ok(entries) => (entries, vec![]),
+            Err(error) => (vec![], vec![format!("解析启动项失败: {error}")]),
+        },
+        Err(error) => (vec![], vec![format!("读取启动项失败: {error}")]),
+    };
     StartupList {
         entries,
         captured_at: now(),
-        warnings: vec![],
+        warnings,
     }
 }
 fn startup_parts(id: &str) -> Option<(&str, &str)> {

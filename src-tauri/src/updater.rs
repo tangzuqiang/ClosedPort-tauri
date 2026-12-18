@@ -3,8 +3,22 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::AppHandle;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const SILENT_ARGS: [&str; 3] = ["/S", "/R", "/UPDATE"];
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 pub const UPDATE_FEED_URL: &str = "http://111.230.247.111/closedport/latest.json";
 
@@ -44,6 +58,23 @@ pub fn check_update() -> Result<UpdateInfo, String> {
 }
 
 pub fn install_update(app: AppHandle) -> Result<String, String> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("更新正在进行中".to_string());
+    }
+    let result = prepare_and_launch();
+    match &result {
+        Ok(_) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                app.exit(0);
+            });
+        }
+        Err(_) => INSTALLING.store(false, Ordering::SeqCst),
+    }
+    result
+}
+
+fn prepare_and_launch() -> Result<String, String> {
     let manifest = fetch_manifest()?;
     if !is_newer(&manifest.version, &current_version()) {
         return Err("当前已是最新版本".to_string());
@@ -52,14 +83,11 @@ pub fn install_update(app: AppHandle) -> Result<String, String> {
         return Err("更新清单没有安装包地址".to_string());
     }
     let package = download_installer(&manifest)?;
-    launch_installer(&package)?;
-    std::thread::spawn(move || {
-        // Give the installer time to take the foreground before we exit, and
-        // release our exe so the installer can overwrite it.
-        std::thread::sleep(Duration::from_millis(1500));
-        app.exit(0);
-    });
-    Ok("安装包已打开，请按安装向导完成更新；应用即将退出".to_string())
+    launch_silent(&package)?;
+    Ok(format!(
+        "正在静默安装 {}，完成后会自动重新打开",
+        manifest.version
+    ))
 }
 
 fn fetch_manifest() -> Result<UpdateManifest, String> {
@@ -98,6 +126,9 @@ fn fetch_manifest() -> Result<UpdateManifest, String> {
 }
 
 fn download_installer(manifest: &UpdateManifest) -> Result<PathBuf, String> {
+    if !manifest.url.to_ascii_lowercase().ends_with(".exe") {
+        return Err("静默更新只支持 NSIS 安装包（*-setup.exe）".to_string());
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(180)))
@@ -124,55 +155,26 @@ fn download_installer(manifest: &UpdateManifest) -> Result<PathBuf, String> {
             return Err("安装包校验失败，请重新发布更新".to_string());
         }
     }
-    let ext = if manifest.url.to_ascii_lowercase().ends_with(".msi") {
-        "msi"
-    } else {
-        "exe"
-    };
-    let path = std::env::temp_dir().join(format!("closedport-setup-{}.{ext}", manifest.version));
+    let path = std::env::temp_dir().join(format!("closedport-setup-{}.exe", manifest.version));
     let mut file = File::create(&path).map_err(|e| format!("无法保存安装包：{e}"))?;
     file.write_all(&bytes)
         .map_err(|e| format!("写入安装包失败：{e}"))?;
     Ok(path)
 }
 
-/// Open the installer through the shell so Windows handles UAC elevation and
-/// shows the normal setup wizard (the user finishes the install themselves).
+/// `/S` 静默，`/R` 装完重新打开，`/UPDATE` 按更新覆盖、不进安装向导。
 #[cfg(windows)]
-fn launch_installer(package: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let file: Vec<u16> = package.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dir: Vec<u16> = package
-        .parent()
-        .map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect())
-        .unwrap_or_else(|| vec![0]);
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR(dir.as_ptr()),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = result.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "无法打开安装包（错误码 {code}），可手动运行：{}",
-            package.display()
-        ))
-    }
+fn launch_silent(package: &Path) -> Result<(), String> {
+    Command::new(package)
+        .args(SILENT_ARGS)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动安装程序：{e}，可手动运行：{}", package.display()))
 }
 
 #[cfg(not(windows))]
-fn launch_installer(package: &Path) -> Result<(), String> {
+fn launch_silent(package: &Path) -> Result<(), String> {
     Err(format!(
         "当前平台不支持自动安装，请手动运行：{}",
         package.display()

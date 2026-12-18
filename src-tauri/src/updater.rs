@@ -173,7 +173,10 @@ fn launch_installer(package: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn launch_installer(package: &Path) -> Result<(), String> {
-    Err(format!("当前平台不支持自动安装，请手动运行：{}", package.display()))
+    Err(format!(
+        "当前平台不支持自动安装，请手动运行：{}",
+        package.display()
+    ))
 }
 
 fn is_newer(latest: &str, current: &str) -> bool {

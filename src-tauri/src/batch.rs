@@ -5,16 +5,15 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
 
-use crate::{now, Mutation, NoWindow};
+use crate::{now, proc_ctl::TrackedProc, Mutation};
 
 fn default_true() -> bool {
     true
@@ -88,7 +87,7 @@ struct Running {
     run_id: String,
     pid: u32,
     started_at: u64,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<TrackedProc>>,
 }
 
 #[derive(Default)]
@@ -199,86 +198,40 @@ fn is_same_process(pid: u32, recorded_start: Option<u64>) -> bool {
     }
 }
 
-fn kill_tree(pid: u32) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        crate::output("taskkill", &["/PID", &pid.to_string(), "/T", "/F"]).map(|_| ())
-    }
-    #[cfg(not(windows))]
-    {
-        let group = format!("-{pid}");
-        crate::output("kill", &["-TERM", &group])
-            .or_else(|_| crate::output("kill", &["-KILL", &pid.to_string()]))
-            .map(|_| ())
-    }
-}
-
-fn wait_gone(pid: u32, child: Option<&Arc<Mutex<Child>>>, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let gone = match child {
-            Some(c) => !matches!(c.lock().try_wait(), Ok(None)),
-            None => process_start(pid).is_none(),
-        };
-        if gone {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Kill the managed child of `id`, or the recorded `last_pid` when the app was
-/// restarted in between. Returns the killed PID.
-fn kill_existing(state: &BatchState, item: &BatchCommand) -> Option<u32> {
-    let managed = state
-        .running
-        .lock()
-        .get(&item.id)
-        .map(|r| (r.pid, r.child.clone()));
-    if let Some((pid, child)) = managed {
-        if matches!(child.lock().try_wait(), Ok(None)) {
-            let _ = kill_tree(pid);
-            if matches!(child.lock().try_wait(), Ok(None)) {
-                let _ = child.lock().kill();
-            }
-            wait_gone(pid, Some(&child), Duration::from_secs(5));
-            return Some(pid);
+/// Ask the managed process to exit, then make sure its descendants are gone.
+/// Falls back to the recorded PID when this app was restarted in between.
+fn kill_existing(
+    app: &tauri::AppHandle,
+    state: &BatchState,
+    item: &BatchCommand,
+    run_id: &str,
+) -> Result<Option<u32>, String> {
+    let managed = state.running.lock().get(&item.id).map(|r| r.child.clone());
+    if let Some(child) = managed {
+        let still_running = matches!(child.lock().try_wait(), Ok(None) | Err(_));
+        if still_running {
+            let (pid, scope) = {
+                let proc = child.lock();
+                (proc.pid(), proc.scope())
+            };
+            let note = crate::proc_ctl::stop_with(pid, scope, true, &|msg| {
+                emit(app, &item.id, run_id, "system", msg.to_string());
+            })?;
+            emit(app, &item.id, run_id, "system", note);
+            return Ok(Some(pid));
         }
     }
-    let pid = item.last_pid?;
+    let Some(pid) = item.last_pid else {
+        return Ok(None);
+    };
     if !is_same_process(pid, item.last_pid_start) {
-        return None;
+        return Ok(None);
     }
-    let _ = kill_tree(pid);
-    wait_gone(pid, None, Duration::from_secs(5));
-    Some(pid)
-}
-
-fn shell_command(item: &BatchCommand) -> Command {
-    #[cfg(windows)]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let mut x = Command::new("cmd.exe");
-        x.arg("/D").arg("/S").arg("/C");
-        x.raw_arg(format!("\"{}\"", item.command));
-        x.creation_flags_no_window();
-        x
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        use std::os::unix::process::CommandExt;
-        let mut x = Command::new("sh");
-        x.args(["-c", &item.command]).process_group(0);
-        x.creation_flags_no_window();
-        x
-    };
-    if !item.cwd.trim().is_empty() {
-        cmd.current_dir(item.cwd.trim());
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd
+    let note = crate::proc_ctl::stop_with(pid, crate::proc_ctl::external_scope(), true, &|msg| {
+        emit(app, &item.id, run_id, "system", msg.to_string());
+    })?;
+    emit(app, &item.id, run_id, "system", note);
+    Ok(Some(pid))
 }
 
 fn pipe_lines(
@@ -305,7 +258,12 @@ fn pipe_lines(
     });
 }
 
-fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool) -> BatchActionResult {
+fn start_one(
+    app: &tauri::AppHandle,
+    state: &BatchState,
+    id: &str,
+    restart: bool,
+) -> BatchActionResult {
     let fail = |message: String| BatchActionResult {
         id: id.into(),
         success: false,
@@ -313,10 +271,7 @@ fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool
         pid: None,
         run_id: None,
     };
-    let Some(item) = read_all_locked(app, state)
-        .into_iter()
-        .find(|x| x.id == id)
-    else {
+    let Some(item) = read_all_locked(app, state).into_iter().find(|x| x.id == id) else {
         return fail("命令不存在".into());
     };
     let already_running = state
@@ -329,23 +284,28 @@ fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool
     }
     let run_id = Uuid::new_v4().to_string();
     if restart || item.kill_before_start {
-        if let Some(old) = kill_existing(state, &item) {
-            emit(app, id, &run_id, "system", format!("已结束旧进程树 PID {old}"));
+        match kill_existing(app, state, &item, &run_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(err) => {
+                emit(app, id, &run_id, "error", err.clone());
+                return fail(format!("旧进程未退出，已取消启动：{err}"));
+            }
         }
     }
 
-    let mut child = match shell_command(&item).spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            emit(app, id, &run_id, "error", format!("启动失败：{e}"));
-            return fail(format!("启动失败：{e}"));
+    let mut child = match crate::proc_ctl::spawn(&item.command, &item.cwd) {
+        Ok(proc) => proc,
+        Err(err) => {
+            emit(app, id, &run_id, "error", format!("启动失败：{err}"));
+            return fail(format!("启动失败：{err}"));
         }
     };
-    let pid = child.id();
+    let pid = child.pid();
     let started_at = now();
     let pid_start = process_start(pid);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
     let child = Arc::new(Mutex::new(child));
     state.running.lock().insert(
         id.into(),
@@ -388,11 +348,11 @@ fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool
     let cid = id.to_string();
     let rid = run_id.clone();
     thread::spawn(move || {
-        let status = loop {
-            if let Ok(Some(s)) = child.lock().try_wait() {
-                break s;
+        let code = loop {
+            match child.lock().try_wait() {
+                Ok(Some(code)) => break code,
+                Ok(None) | Err(_) => thread::sleep(Duration::from_millis(200)),
             }
-            thread::sleep(Duration::from_millis(200));
         };
         let state = app2.state::<BatchState>();
         {
@@ -401,7 +361,7 @@ fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool
                 running.remove(&cid);
             }
         }
-        let code = status.code();
+        let code = Some(code);
         let _ = modify(&app2, &state, |items| {
             if let Some(x) = items
                 .iter_mut()
@@ -436,30 +396,32 @@ fn start_one(app: &tauri::AppHandle, state: &BatchState, id: &str, restart: bool
 
 fn stop_one(app: &tauri::AppHandle, state: &BatchState, id: &str) -> BatchActionResult {
     let item = read_all_locked(app, state).into_iter().find(|x| x.id == id);
-    let killed = item.as_ref().and_then(|x| kill_existing(state, x));
-    if let Some(pid) = killed {
-        let run_id = state
-            .running
-            .lock()
-            .get(id)
-            .map(|r| r.run_id.clone())
-            .unwrap_or_default();
-        emit(app, id, &run_id, "system", format!("已结束进程树 PID {pid}"));
-    }
+    let run_id = state
+        .running
+        .lock()
+        .get(id)
+        .map(|r| r.run_id.clone())
+        .unwrap_or_default();
+    let killed = item.as_ref().map(|x| kill_existing(app, state, x, &run_id));
+    let (success, message, pid) = match killed {
+        None => (false, Some("命令不存在".into()), None),
+        Some(Ok(None)) => (true, Some("进程未在运行".into()), None),
+        Some(Ok(Some(pid))) => (true, None, Some(pid)),
+        Some(Err(err)) => (false, Some(err), None),
+    };
     BatchActionResult {
         id: id.into(),
-        success: item.is_some(),
-        message: match (&item, killed) {
-            (None, _) => Some("命令不存在".into()),
-            (Some(_), None) => Some("进程未在运行".into()),
-            _ => None,
-        },
-        pid: killed,
+        success,
+        message,
+        pid,
         run_id: None,
     }
 }
 
-fn run_parallel(ids: Vec<String>, f: impl Fn(&str) -> BatchActionResult + Send + Sync) -> Vec<BatchActionResult> {
+fn run_parallel(
+    ids: Vec<String>,
+    f: impl Fn(&str) -> BatchActionResult + Send + Sync,
+) -> Vec<BatchActionResult> {
     let f = &f;
     thread::scope(|s| {
         let handles: Vec<_> = ids.iter().map(|id| s.spawn(move || f(id))).collect();
@@ -468,7 +430,10 @@ fn run_parallel(ids: Vec<String>, f: impl Fn(&str) -> BatchActionResult + Send +
 }
 
 #[tauri::command]
-pub fn list_batch_commands(app: tauri::AppHandle, state: State<BatchState>) -> Vec<BatchCommandView> {
+pub fn list_batch_commands(
+    app: tauri::AppHandle,
+    state: State<BatchState>,
+) -> Vec<BatchCommandView> {
     let commands = read_all_locked(&app, &state);
     let running = state.running.lock();
     commands
@@ -594,7 +559,11 @@ fn apply_bulk_edit(
         return Err(format!("找不到命令：{id}"));
     }
     let update_count = ids.len().min(inputs.len());
-    if inputs.iter().take(update_count).any(|input| input.command.trim().is_empty()) {
+    if inputs
+        .iter()
+        .take(update_count)
+        .any(|input| input.command.trim().is_empty())
+    {
         return Err("命令不能为空".into());
     }
 
@@ -649,8 +618,7 @@ pub fn delete_batch_commands(
         };
     }
     crate::mutation(
-        modify(&app, &state, |items| items.retain(|x| !ids.contains(&x.id)))
-            .map(|_| String::new()),
+        modify(&app, &state, |items| items.retain(|x| !ids.contains(&x.id))).map(|_| String::new()),
     )
 }
 
@@ -784,7 +752,13 @@ mod tests {
     fn bulk_edit_with_fewer_lines_leaves_remaining_commands() {
         let mut items = vec![command("a"), command("b")];
 
-        apply_bulk_edit(&mut items, &["a".into(), "b".into()], vec![input("A", "echo a")], 3).unwrap();
+        apply_bulk_edit(
+            &mut items,
+            &["a".into(), "b".into()],
+            vec![input("A", "echo a")],
+            3,
+        )
+        .unwrap();
 
         assert_eq!(items[0].name, "A");
         assert_eq!(items[1].name, "b");
@@ -795,7 +769,8 @@ mod tests {
     fn bulk_edit_rejects_unknown_id_without_changes() {
         let mut items = vec![command("a")];
 
-        let err = apply_bulk_edit(&mut items, &["missing".into()], vec![input("A", "echo")], 1).unwrap_err();
+        let err = apply_bulk_edit(&mut items, &["missing".into()], vec![input("A", "echo")], 1)
+            .unwrap_err();
 
         assert!(err.contains("missing"));
         assert_eq!(items[0].name, "a");

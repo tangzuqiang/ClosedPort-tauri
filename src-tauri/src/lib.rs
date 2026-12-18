@@ -21,6 +21,7 @@ use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use uuid::Uuid;
 
 mod batch;
+mod proc_ctl;
 mod updater;
 
 fn now() -> u64 {
@@ -290,21 +291,17 @@ fn list_processes() -> ProcessListResult {
 }
 #[tauri::command]
 fn kill_process(pid: u32, force: bool) -> KillResult {
-    let result = if cfg!(windows) {
-        output(
-            "taskkill",
-            &["/PID", &pid.to_string(), if force { "/F" } else { "/T" }],
-        )
-    } else {
-        output(
-            "kill",
-            &[if force { "-9" } else { "-15" }, &pid.to_string()],
-        )
-    };
-    KillResult {
-        pid,
-        success: result.is_ok(),
-        message: result.err(),
+    match proc_ctl::stop_pid(pid, !force) {
+        Ok(message) => KillResult {
+            pid,
+            success: true,
+            message: Some(message),
+        },
+        Err(message) => KillResult {
+            pid,
+            success: false,
+            message: Some(message),
+        },
     }
 }
 #[tauri::command]
@@ -1320,8 +1317,7 @@ pub fn run() {
                 window.set_title(&format!("ClosedPort {}", updater::current_version()))?;
             }
             let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let floating =
-                MenuItem::with_id(app, "floating", "切换悬浮窗", true, None::<&str>)?;
+            let floating = MenuItem::with_id(app, "floating", "切换悬浮窗", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出 ClosedPort", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &floating, &quit])?;
             TrayIconBuilder::new()

@@ -138,7 +138,7 @@ const FloatingPanel: React.FC = () => {
 
   const killOne = async (pid: number) => {
     if (!confirm(t('proc.killOneConfirm').replace('{pid}', String(pid)))) return;
-    const res = await window.closedport.killProcess(pid, true);
+    const res = await window.closedport.killProcess(pid);
     if (!res.success) alert(`${t('ports.failed')} ${res.message}`);
     await refresh();
   };

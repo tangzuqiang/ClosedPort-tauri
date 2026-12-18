@@ -491,7 +491,7 @@ const PortsView: React.FC<{ systemInfo: SystemInfo | null }> = ({
 
   const killOne = async (pid: number) => {
     if (!confirm(t('ports.killOneConfirm').replace('{pid}', String(pid)))) return;
-    const res = await window.closedport.killProcess(pid, true);
+    const res = await window.closedport.killProcess(pid);
     if (!res.success) {
       alert(`${t('ports.failed')} ${pid}: ${res.message}`);
     } else {
@@ -504,7 +504,7 @@ const PortsView: React.FC<{ systemInfo: SystemInfo | null }> = ({
     if (selected.size === 0) return;
     if (!confirm(t('ports.killManyConfirm').replace('{n}', String(selected.size)))) return;
     const pids = Array.from(selected);
-    const results = await window.closedport.killProcesses(pids, true);
+    const results = await window.closedport.killProcesses(pids);
     const failed = results.filter((r) => !r.success);
     if (failed.length > 0) {
       alert(
@@ -520,7 +520,7 @@ const PortsView: React.FC<{ systemInfo: SystemInfo | null }> = ({
   const killGroup = async (pids: number[]) => {
     if (pids.length === 0) return;
     if (!confirm(t('ports.killGroupConfirm').replace('{n}', String(pids.length)))) return;
-    const results = await window.closedport.killProcesses(pids, true);
+    const results = await window.closedport.killProcesses(pids);
     const failed = results.filter((r) => !r.success);
     if (failed.length > 0) {
       alert(
@@ -1011,7 +1011,7 @@ const FolderView: React.FC<{ systemInfo: SystemInfo | null }> = ({
 
   const killOne = async (pid: number) => {
     if (!confirm(t('folder.killOneConfirm').replace('{pid}', String(pid)))) return;
-    const res = await window.closedport.killProcess(pid, true);
+    const res = await window.closedport.killProcess(pid);
     if (!res.success) alert(`${t('ports.failed')} ${res.message}`);
     await scan();
   };
@@ -1021,7 +1021,7 @@ const FolderView: React.FC<{ systemInfo: SystemInfo | null }> = ({
   const killAll = async () => {
     if (uniquePids.length === 0) return;
     if (!confirm(t('folder.killManyConfirm').replace('{n}', String(uniquePids.length)))) return;
-    const results = await window.closedport.killProcesses(uniquePids, true);
+    const results = await window.closedport.killProcesses(uniquePids);
     const failed = results.filter((r) => !r.success);
     if (failed.length > 0) {
       alert(
@@ -1504,7 +1504,7 @@ const ProcessesView: React.FC = () => {
 
   const killOne = async (pid: number) => {
     if (!confirm(tr('proc.killOneConfirm').replace('{pid}', String(pid)))) return;
-    const res = await window.closedport.killProcess(pid, true);
+    const res = await window.closedport.killProcess(pid);
     if (!res.success) alert(`${tr('ports.failed')} ${pid}: ${res.message}`);
     setSelected((prev) => {
       const next = new Set(prev);
@@ -1519,7 +1519,7 @@ const ProcessesView: React.FC = () => {
     if (pids.length === 0) return;
     if (!confirm(tr('proc.killSelectedConfirm').replace('{n}', String(pids.length))))
       return;
-    const results = await window.closedport.killProcesses(pids, true);
+    const results = await window.closedport.killProcesses(pids);
     const failed = results.filter((r) => !r.success);
     if (failed.length > 0) {
       alert(
@@ -1536,7 +1536,7 @@ const ProcessesView: React.FC = () => {
   const killGroup = async (pids: number[]) => {
     if (pids.length === 0) return;
     if (!confirm(tr('proc.killGroupConfirm').replace('{n}', String(pids.length)))) return;
-    const results = await window.closedport.killProcesses(pids, true);
+    const results = await window.closedport.killProcesses(pids);
     const failed = results.filter((r) => !r.success);
     if (failed.length > 0) {
       alert(
